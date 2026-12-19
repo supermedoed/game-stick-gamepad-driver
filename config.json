@@ -1,0 +1,40 @@
+{
+  "nintendo_layout": true,
+  "only_when_target_active": true,
+  "target_processes": [
+    "DarkSoulsRemastered.exe"
+  ],
+  "game_exe": "D:\\Game\\DARK SOULS REMASTERED\\DarkSoulsRemastered.exe",
+  "game_launch_delay_ms": 2500,
+  "devices": {
+    "vid": "20BC",
+    "pid": "5500",
+    "interfaces": [
+      "MI_00",
+      "MI_01"
+    ]
+  },
+  "movement": {
+    "deadzone": 0.22,
+    "axis_threshold": 0.4
+  },
+  "camera": {
+    "deadzone": 0.16,
+    "exponent": 1.8,
+    "max_speed_x": 850.0,
+    "max_speed_y": 850.0,
+    "normal_speed_multiplier": 2.7,
+    "aim_button": "lt",
+    "smoothing": 0.25,
+    "invert_x": false,
+    "invert_y": false
+  },
+  "l3_action": "walk",
+  "dpad_arrows_mode": "always",
+  "guide_menu_layer": true,
+  "wheel_mod_hold_ms": 60,
+  "wheel_repeat_ms": 0,
+  "use_darksouls_keyfile": true,
+  "darksouls_keys_ini": "",
+  "log_events": false
+}

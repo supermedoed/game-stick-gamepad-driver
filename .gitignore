@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Локальные ярлыки и журналы
+*.lnk
+драйвер.log
+*.log
