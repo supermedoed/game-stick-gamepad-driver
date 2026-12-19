@@ -62,10 +62,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "movement": {
         "deadzone": 0.22,        # мёртвая зона левого стика (0..1)
         # Бег по прямой: боковое отклонение стика игнорируется, пока оно не превысит порог.
-        # diagonal_enter = sin(угла): 0.58 ≈ 35.5° (при большем уклоне включается диагональ);
-        # diagonal_keep — порог, при котором уже включённая диагональ ещё держится (0.42 ≈ 25°).
-        "diagonal_enter": 0.58,
-        "diagonal_keep": 0.42,
+        # diagonal_enter = sin(угла): 0.26 ≈ 15° (при большем уклоне включается диагональ);
+        # diagonal_keep — порог, при котором уже включённая диагональ ещё держится (0.17 ≈ 10°).
+        "diagonal_enter": 0.26,
+        "diagonal_keep": 0.17,
     },
 
     "camera": {
@@ -75,11 +75,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "max_speed_y": 850.0,
         "normal_speed_multiplier": 2.7,  # обычный вид: множитель к скоростям прицеливания (×2.7 = 2295/2295)
         "aim_button": "lt",      # кнопка прицеливания: "lt" (L2), "lb" (L1) или "none" (не менять скорость)
-        # «Взмах» мышью: резкое отклонение правого стика влево/вправо после центра добавляет
-        # короткий импульс движения мыши — в захвате цели это переключает цель, как правый стик Xbox.
+        # Смена цели двойным быстрым «дёргом» правого стика влево/вправо (как правый стик Xbox).
+        # Одиночное отклонение стика камеру не дёргает — камера работает плавно, как обычно.
+        # Если стик дважды за короткое время быстро отклоняется в одну сторону (с возвратом к центру
+        # между дёргами), драйвер один раз добавляет короткий импульс движения мыши.
         "flick_enabled": True,
-        "flick_threshold": 0.72,  # |X| правого стика, при котором считается «взмах»
-        "flick_burst_px": 340.0,  # сколько пикселей мыши добавляет один взмах (за 2 тика ~16 мс)
+        "flick_threshold": 0.72,           # |X| правого стика, при котором дёрг считается «быстрым отклонением»
+        "flick_burst_px": 340.0,           # импульс движения мыши для переключения цели (за 2 тика ~16 мс)
+        "double_flick_window_ms": 500.0,   # окно между двумя дёргами в одну сторону, мс
+        "double_flick_quick_ms": 200.0,    # за сколько мс стик должен отклониться от центра до порога, мс
         "smoothing": 0.25,       # сглаживание 0..0.9 (0 — без сглаживания)
         "invert_x": False,
         "invert_y": False,
@@ -887,8 +891,9 @@ class Driver:
         self.cam_acc_y = 0.0
         self.flick_pending = 0.0            # остаток импульса «взмаха» мышью, пиксели
         self.flick_low_time: Optional[float] = None  # когда правый стик последний раз был у центра
-        self.flick_armed = True             # готов ли стик к новому взмаху (нужно вернуть к центру)
-        self.flick_last_time = -1e9
+        self.flick_armed = True             # готов ли стик к новому дёргу (нужно вернуть к центру)
+        self.flick_last_dir = 0             # направление первого дёрга в паре (+1 вправо / -1 влево / 0 нет)
+        self.flick_last_time = -1e9         # время первого дёрга в паре
         self.log_state: Dict[str, bool] = {}
         self.guide_layer_active = False
 
@@ -931,6 +936,7 @@ class Driver:
         self.flick_pending = 0.0
         self.flick_low_time = None
         self.flick_armed = True
+        self.flick_last_dir = 0
         self.flick_last_time = -1e9
 
     # ----- стики -----
@@ -1002,26 +1008,40 @@ class Driver:
         nx = clamp((pad.rx - 128) / 127.0, -1.0, 1.0)   # +1 = вправо
         ny = clamp((pad.ry - 128) / 127.0, -1.0, 1.0)   # +1 = вниз
 
-        # --- «взмах» мышью для смены цели при захвате ---
-        # Резкое отклонение правого стика влево/вправо от центра добавляет короткий импульс
-        # движения мыши (как быстрый взмах физической мышью). В обычном виде это ещё и
-        # ускоряет резкий поворот камеры, в прицеливании взмахи отключены.
+        # --- смена цели двойным быстрым «дёргом» правого стика влево/вправо ---
+        # Одиночное отклонение стика камеру не дёргает: она работает плавно, как обычно.
+        # Если стик дважды за короткое время быстро отклоняется в одну и ту же сторону
+        # (между дёргами возвращаясь к центру), драйвер один раз добавляет короткий импульс
+        # движения мыши — в захвате цели Dark Souls переключает цель (как правый стик Xbox).
         flick_thr = clamp(float(ccfg.get("flick_threshold", 0.72)), 0.2, 0.99)
         flick_burst = max(0.0, float(ccfg.get("flick_burst_px", 340.0)))
+        df_window = max(0.05, float(ccfg.get("double_flick_window_ms", 500.0)) / 1000.0)
+        df_quick = max(0.02, float(ccfg.get("double_flick_quick_ms", 200.0)) / 1000.0)
+        center_eps = 0.25
         flick_triggered = False
-        if ccfg.get("flick_enabled", True) and flick_burst > 0.0:
-            if abs(nx) < 0.30:
+        if ccfg.get("flick_enabled", True) and flick_burst > 0.0 and now is not None:
+            if self.flick_last_dir != 0 and now - self.flick_last_time > df_window:
+                self.flick_last_dir = 0
+            if abs(nx) < center_eps:
                 self.flick_armed = True
                 self.flick_low_time = now
-            elif (not aiming and self.flick_armed and now is not None
-                  and abs(nx) >= flick_thr and self.flick_low_time is not None
-                  and 0.0 <= now - self.flick_low_time <= 0.14
-                  and now - self.flick_last_time >= 0.22):
-                self.flick_pending += flick_burst if nx > 0 else -flick_burst
+            elif aiming:
+                self.flick_armed = False          # в прицеливании смена цели не нужна
+            elif (self.flick_armed and abs(nx) >= flick_thr and abs(nx) > abs(ny)
+                  and self.flick_low_time is not None
+                  and 0.0 <= now - self.flick_low_time <= df_quick):
+                direction = 1 if nx > 0 else -1
                 self.flick_armed = False
                 self.flick_low_time = None
-                self.flick_last_time = now
-                flick_triggered = True
+                if self.flick_last_dir == direction and now - self.flick_last_time <= df_window:
+                    # второй быстрый дёрг в ту же сторону — переключаем цель
+                    self.flick_pending += flick_burst * direction
+                    self.flick_last_dir = 0
+                    self.flick_last_time = now
+                    flick_triggered = True
+                else:
+                    self.flick_last_dir = direction
+                    self.flick_last_time = now
         else:
             self.flick_pending = 0.0
 
@@ -1897,10 +1917,11 @@ def cmd_selftest() -> int:
     cfg["darksouls_keys_ini"] = ""  # встроенная раскладка = текущая раскладка пользователя
     cfg["use_darksouls_keyfile"] = False
     # Фиксируем параметры стиков/камеры для воспроизводимых проверок (независимо от значений по умолчанию).
-    cfg["movement"].update({"deadzone": 0.22, "diagonal_enter": 0.58, "diagonal_keep": 0.42})
+    cfg["movement"].update({"deadzone": 0.22, "diagonal_enter": 0.26, "diagonal_keep": 0.17})
     cfg["camera"].update({"deadzone": 0.16, "exponent": 1.8, "max_speed_x": 1100.0, "max_speed_y": 750.0,
                           "normal_speed_multiplier": 2.0, "smoothing": 0.25, "flick_enabled": True,
-                          "flick_threshold": 0.72, "flick_burst_px": 340.0})
+                          "flick_threshold": 0.72, "flick_burst_px": 340.0,
+                          "double_flick_window_ms": 500.0, "double_flick_quick_ms": 200.0})
     bindings = dict(FALLBACK_BINDINGS)
 
     def new_driver() -> Tuple[Driver, _StubSender]:
@@ -2026,19 +2047,19 @@ def cmd_selftest() -> int:
     assert sorted(ev, key=str) == sorted([_dik_key(17, True), _dik_key(32, True)], key=str), ev
     print("  [ok] Левый стик -> W/A/S/D (8 направлений, гистерезис)")
 
-    # 8b. Бег по прямой: небольшой боковой уклон игнорируется, диагональ — только при явном уклоне
+    # 8b. Бег по прямой: боковой уклон до ~15° игнорируется, диагональ — при уклоне больше ~15°
     d, s = new_driver()
     ev = step(d, DeviceState(lx=128, ly=0))      # чистый бег вперёд
     assert ev == [_dik_key(17, False)], ev
-    ev = step(d, DeviceState(lx=191, ly=18))     # уклон ~30° вправо при беге вперёд: должен остаться только W
+    ev = step(d, DeviceState(lx=150, ly=3))      # уклон ~10° вправо при беге вперёд: должен остаться только W
     assert ev == [], ev
-    ev = step(d, DeviceState(lx=210, ly=31))     # уклон ~40° вправо: включается диагональ W+D
+    ev = step(d, DeviceState(lx=171, ly=9))      # уклон ~20° вправо: включается диагональ W+D
     assert ev == [_dik_key(32, False)], ev
-    ev = step(d, DeviceState(lx=197, ly=22))     # вернулись к ~33°: гистерезис — диагональ ещё держится
+    ev = step(d, DeviceState(lx=154, ly=4))      # вернулись к ~12°: гистерезис — диагональ ещё держится
     assert ev == [], ev
-    ev = step(d, DeviceState(lx=171, ly=9))      # ~20°: диагональ выключается, остаётся прямой бег
+    ev = step(d, DeviceState(lx=141, ly=2))      # ~6°: диагональ выключается, остаётся прямой бег
     assert ev == [_dik_key(32, True)], ev
-    print("  [ok] Бег по прямой: боковой уклон до ~35° игнорируется, диагональ включается при ~40° и держится до ~25°")
+    print("  [ok] Бег по прямой: боковой уклон до ~15° игнорируется, диагональ включается при ~20° и держится до ~12°")
 
     # 9. Правый стик -> движение мыши с нужным знаком
     d, s = new_driver()
@@ -2072,25 +2093,53 @@ def cmd_selftest() -> int:
     assert dx_same == dx_normal, (dx_same, dx_normal)
     print(f"  [ok] Камера: обычный вид ×2 ({dx_normal} px/тик), прицеливание ×1 ({dx_aim} px/тик)")
 
-    # 9c. «Взмах» правым стиком: резкое отклонение вбок от центра добавляет импульс (смена цели в захвате)
+    # 9c. Смена цели двойным быстрым «дёргом» правого стика: одиночный дёрг камеру не дёргает,
+    #     второй быстрый дёрг в ту же сторону (с возвратом к центру) добавляет импульс +340 px.
+    cx = DeviceState(rx=128, ry=128)
+    rx_full = DeviceState(rx=255, ry=128)
+
+    def move_dx(evs: List[Tuple[Any, ...]]) -> int:
+        return sum(e[1] for e in evs if e[0] == "move")
+
+    # одиночный быстрый дёрг вправо — только обычное плавное движение, без импульса
     d, s = new_driver()
-    assert step(d, DeviceState(rx=128, ry=128), dt=0.02) == []   # стик в центре
-    ev = step(d, DeviceState(rx=255, ry=128), dt=0.05)           # резко вправо (за 50 мс < 140 мс)
-    dx1 = sum(e[1] for e in ev if e[0] == "move")
-    assert dx1 == dx_normal + 170, (dx1, ev)                     # обычное движение + первая половина взмаха
-    ev = step(d, DeviceState(rx=255, ry=128), dt=0.01)
-    dx2 = sum(e[1] for e in ev if e[0] == "move")
-    assert 180 <= dx2 <= 205, (dx2, ev)                          # вторая половина взмаха
-    ev = step(d, DeviceState(rx=255, ry=128), dt=0.05)           # стик всё ещё отклонён — повторного взмаха нет
-    dx3 = sum(e[1] for e in ev if e[0] == "move")
-    assert dx3 < 120, (dx3, ev)
-    # в прицеливании взмахи отключены
+    assert [_ev_desc(e) for e in d.tick(cx, True, 1.00, 0.01)] == []
+    dx_one = move_dx([_ev_desc(e) for e in d.tick(rx_full, True, 1.05, 0.02)])
+    assert 25 <= dx_one <= 40, dx_one
+    # возврат к центру, затем второй быстрый дёрг вправо в пределах окна 500 мс → импульс
+    d.tick(cx, True, 1.12, 0.02)
+    dx_two = move_dx([_ev_desc(e) for e in d.tick(rx_full, True, 1.30, 0.02)])
+    assert 195 <= dx_two <= 220, dx_two                      # ~35 обычного хода + 170 (половина импульса 340)
+    dx_two2 = move_dx([_ev_desc(e) for e in d.tick(rx_full, True, 1.31, 0.01)])
+    assert 180 <= dx_two2 <= 205, dx_two2                    # вторая половина импульса
+    dx_two3 = move_dx([_ev_desc(e) for e in d.tick(rx_full, True, 1.33, 0.02)])
+    assert dx_two3 < 70, dx_two3                             # стик всё ещё отклонён — новых импульсов нет
+
+    # дёрги в разные стороны не считаются парой
     d, s = new_driver()
-    step(d, DeviceState(rx=128, ry=128), dt=0.02)
-    ev = step(d, DeviceState(rx=255, ry=128, buttons=1 << 8), dt=0.05)
-    dx_aim_flick = sum(e[1] for e in ev if e[0] == "move")
-    assert dx_aim_flick == dx_aim, (dx_aim_flick, ev)
-    print("  [ok] «Взмах» правым стиком вбок: +340 px за ~16 мс (смена цели в захвате), в прицеле отключён")
+    d.tick(cx, True, 1.00, 0.01)
+    d.tick(DeviceState(rx=255, ry=128), True, 1.05, 0.02)    # вправо
+    d.tick(cx, True, 1.10, 0.02)
+    dx_left = move_dx([_ev_desc(e) for e in d.tick(DeviceState(rx=0, ry=128), True, 1.15, 0.02)])
+    assert -45 <= dx_left <= -25, dx_left                    # влево — без импульса
+
+    # медленное отклонение (дольше 200 мс от центра) не считается быстрым дёргом
+    d, s = new_driver()
+    d.tick(cx, True, 1.00, 0.01)
+    d.tick(DeviceState(rx=179, ry=128), True, 1.15, 0.02)    # плавно отклонили наполовину
+    dx_slow = move_dx([_ev_desc(e) for e in d.tick(rx_full, True, 1.30, 0.02)])  # дошли до края спустя 300 мс
+    assert dx_slow < 70, dx_slow
+
+    # в прицеливании (L2) двойные дёрги не дают импульса
+    d, s = new_driver()
+    aim_on = DeviceState(rx=128, ry=128, buttons=1 << 8)
+    aim_r = DeviceState(rx=255, ry=128, buttons=1 << 8)
+    d.tick(aim_on, True, 1.00, 0.01)
+    d.tick(aim_r, True, 1.05, 0.02)
+    d.tick(aim_on, True, 1.10, 0.02)
+    dx_aim_flick = move_dx([_ev_desc(e) for e in d.tick(aim_r, True, 1.15, 0.02)])
+    assert 10 <= dx_aim_flick <= 25, dx_aim_flick            # только медленное движение прицела (~17 px)
+    print("  [ok] Смена цели: двойной быстрый дёрг правого стика в одну сторону (+340 px), одиночный — плавная камера")
 
     # 10. Слой меню Guide: Guide+крест -> Q (назад), Guide+крестовина -> только стрелка (без колеса и Shift)
     d, s = new_driver()
