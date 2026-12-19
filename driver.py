@@ -61,16 +61,25 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
     "movement": {
         "deadzone": 0.22,        # мёртвая зона левого стика (0..1)
-        "axis_threshold": 0.40,  # порог направления (sin 22.5° ≈ 0.383)
+        # Бег по прямой: боковое отклонение стика игнорируется, пока оно не превысит порог.
+        # diagonal_enter = sin(угла): 0.58 ≈ 35.5° (при большем уклоне включается диагональ);
+        # diagonal_keep — порог, при котором уже включённая диагональ ещё держится (0.42 ≈ 25°).
+        "diagonal_enter": 0.58,
+        "diagonal_keep": 0.42,
     },
 
     "camera": {
         "deadzone": 0.16,
         "exponent": 1.8,         # >1 — плавнее около центра
-        "max_speed_x": 1100.0,   # пикселей/с при полном отклонении стика в режиме прицеливания (L2)
-        "max_speed_y": 750.0,
-        "normal_speed_multiplier": 2.0,  # обычный вид: множитель к скоростям прицеливания (×2 = 2200/1500)
+        "max_speed_x": 850.0,    # пикселей/с при полном отклонении стика в режиме прицеливания (L2)
+        "max_speed_y": 850.0,
+        "normal_speed_multiplier": 2.7,  # обычный вид: множитель к скоростям прицеливания (×2.7 = 2295/2295)
         "aim_button": "lt",      # кнопка прицеливания: "lt" (L2), "lb" (L1) или "none" (не менять скорость)
+        # «Взмах» мышью: резкое отклонение правого стика влево/вправо после центра добавляет
+        # короткий импульс движения мыши — в захвате цели это переключает цель, как правый стик Xbox.
+        "flick_enabled": True,
+        "flick_threshold": 0.72,  # |X| правого стика, при котором считается «взмах»
+        "flick_burst_px": 340.0,  # сколько пикселей мыши добавляет один взмах (за 2 тика ~16 мс)
         "smoothing": 0.25,       # сглаживание 0..0.9 (0 — без сглаживания)
         "invert_x": False,
         "invert_y": False,
@@ -876,6 +885,10 @@ class Driver:
         self.cam_sy = 0.0
         self.cam_acc_x = 0.0
         self.cam_acc_y = 0.0
+        self.flick_pending = 0.0            # остаток импульса «взмаха» мышью, пиксели
+        self.flick_low_time: Optional[float] = None  # когда правый стик последний раз был у центра
+        self.flick_armed = True             # готов ли стик к новому взмаху (нужно вернуть к центру)
+        self.flick_last_time = -1e9
         self.log_state: Dict[str, bool] = {}
         self.guide_layer_active = False
 
@@ -915,14 +928,24 @@ class Driver:
         self.move_dirs = [False, False, False, False]
         self.cam_sx = self.cam_sy = 0.0
         self.cam_acc_x = self.cam_acc_y = 0.0
+        self.flick_pending = 0.0
+        self.flick_low_time = None
+        self.flick_armed = True
+        self.flick_last_time = -1e9
 
     # ----- стики -----
 
     def _movement_directions(self, pad: DeviceState) -> Tuple[bool, bool, bool, bool]:
+        """
+        8 направлений с защитой от случайного подруливания при беге по прямой.
+        Основное направление (по большей оси) включается сразу; второе (боковое) — только если
+        стик заметно отклонён в сторону (|компонента| > diagonal_enter). Если диагональ уже
+        включена, она держится до diagonal_keep (гистерезис), поэтому не «дребезжит».
+        """
         mcfg = self.cfg.get("movement", {})
         dz = float(mcfg.get("deadzone", 0.22))
-        thr_on = float(mcfg.get("axis_threshold", 0.40))
-        thr_off = max(0.0, thr_on - 0.10)
+        enter = clamp(float(mcfg.get("diagonal_enter", 0.58)), 0.05, 0.99)
+        keep = clamp(float(mcfg.get("diagonal_keep", 0.42)), 0.0, enter)
         nx = clamp((pad.lx - 128) / 127.0, -1.0, 1.0)
         ny = clamp((pad.ly - 128) / 127.0, -1.0, 1.0)  # +1 = вниз
         mag = math.hypot(nx, ny)
@@ -930,10 +953,24 @@ class Driver:
             return (False, False, False, False)
         ux, uy = nx / mag, ny / mag
         prev_up, prev_down, prev_left, prev_right = self.move_dirs
-        up = (uy < -thr_on) or (prev_up and uy < -thr_off)
-        down = (uy > thr_on) or (prev_down and uy > thr_off)
-        left = (ux < -thr_on) or (prev_left and ux < -thr_off)
-        right = (ux > thr_on) or (prev_right and ux > thr_off)
+        ax, ay = abs(ux), abs(uy)
+        up = down = left = right = False
+        if ax >= ay:
+            # Горизонталь — основное направление; вертикаль добавляется только при явном уклоне.
+            right = ux > 0
+            left = not right
+            if uy < 0:
+                up = (ay > enter) or (prev_up and ay > keep)
+            else:
+                down = (ay > enter) or (prev_down and ay > keep)
+        else:
+            # Вертикаль — основное направление (бег вперёд/назад); вбок — только при явном уклоне.
+            up = uy < 0
+            down = not up
+            if ux > 0:
+                right = (ax > enter) or (prev_right and ax > keep)
+            else:
+                left = (ax > enter) or (prev_left and ax > keep)
         return (up, down, left, right)
 
     def _aim_button(self) -> str:
@@ -949,7 +986,8 @@ class Driver:
         btn = self._aim_button()
         return bool(ctrl.get(btn, False)) if btn != "none" else False
 
-    def _camera_delta(self, pad: DeviceState, dt: float, aiming: bool = False) -> Tuple[int, int]:
+    def _camera_delta(self, pad: DeviceState, dt: float, aiming: bool = False,
+                      now: Optional[float] = None) -> Tuple[int, int]:
         ccfg = self.cfg.get("camera", {})
         dz = float(ccfg.get("deadzone", 0.16))
         exponent = float(ccfg.get("exponent", 1.8))
@@ -963,6 +1001,30 @@ class Driver:
         smoothing = clamp(float(ccfg.get("smoothing", 0.25)), 0.0, 0.95)
         nx = clamp((pad.rx - 128) / 127.0, -1.0, 1.0)   # +1 = вправо
         ny = clamp((pad.ry - 128) / 127.0, -1.0, 1.0)   # +1 = вниз
+
+        # --- «взмах» мышью для смены цели при захвате ---
+        # Резкое отклонение правого стика влево/вправо от центра добавляет короткий импульс
+        # движения мыши (как быстрый взмах физической мышью). В обычном виде это ещё и
+        # ускоряет резкий поворот камеры, в прицеливании взмахи отключены.
+        flick_thr = clamp(float(ccfg.get("flick_threshold", 0.72)), 0.2, 0.99)
+        flick_burst = max(0.0, float(ccfg.get("flick_burst_px", 340.0)))
+        flick_triggered = False
+        if ccfg.get("flick_enabled", True) and flick_burst > 0.0:
+            if abs(nx) < 0.30:
+                self.flick_armed = True
+                self.flick_low_time = now
+            elif (not aiming and self.flick_armed and now is not None
+                  and abs(nx) >= flick_thr and self.flick_low_time is not None
+                  and 0.0 <= now - self.flick_low_time <= 0.14
+                  and now - self.flick_last_time >= 0.22):
+                self.flick_pending += flick_burst if nx > 0 else -flick_burst
+                self.flick_armed = False
+                self.flick_low_time = None
+                self.flick_last_time = now
+                flick_triggered = True
+        else:
+            self.flick_pending = 0.0
+
         mag = math.hypot(nx, ny)
         if mag <= dz:
             tx = ty = 0.0
@@ -978,6 +1040,12 @@ class Driver:
         self.cam_sy = self.cam_sy * smoothing + ty * (1.0 - smoothing)
         self.cam_acc_x += self.cam_sx * max_x * dt
         self.cam_acc_y += self.cam_sy * max_y * dt
+        if self.flick_pending:
+            # Импульс растягивается ровно на 2 тика (~16 мс): половина в тике срабатывания,
+            # половина — в следующем.
+            chunk = self.flick_pending * 0.5 if flick_triggered else self.flick_pending
+            self.cam_acc_x += chunk
+            self.flick_pending -= chunk
         dx = int(self.cam_acc_x)
         dy = int(self.cam_acc_y)
         self.cam_acc_x -= dx
@@ -1114,7 +1182,7 @@ class Driver:
                     self.action_prev[action] = False
             self.action_prev.update(current_actions)
 
-            dx, dy = self._camera_delta(pad, dt, self._is_aiming(ctrl))
+            dx, dy = self._camera_delta(pad, dt, self._is_aiming(ctrl), now)
         else:
             self.guide_layer_active = False
             self._reset_dynamic()
@@ -1828,6 +1896,11 @@ def cmd_selftest() -> int:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG, ensure_ascii=False))
     cfg["darksouls_keys_ini"] = ""  # встроенная раскладка = текущая раскладка пользователя
     cfg["use_darksouls_keyfile"] = False
+    # Фиксируем параметры стиков/камеры для воспроизводимых проверок (независимо от значений по умолчанию).
+    cfg["movement"].update({"deadzone": 0.22, "diagonal_enter": 0.58, "diagonal_keep": 0.42})
+    cfg["camera"].update({"deadzone": 0.16, "exponent": 1.8, "max_speed_x": 1100.0, "max_speed_y": 750.0,
+                          "normal_speed_multiplier": 2.0, "smoothing": 0.25, "flick_enabled": True,
+                          "flick_threshold": 0.72, "flick_burst_px": 340.0})
     bindings = dict(FALLBACK_BINDINGS)
 
     def new_driver() -> Tuple[Driver, _StubSender]:
@@ -1953,6 +2026,20 @@ def cmd_selftest() -> int:
     assert sorted(ev, key=str) == sorted([_dik_key(17, True), _dik_key(32, True)], key=str), ev
     print("  [ok] Левый стик -> W/A/S/D (8 направлений, гистерезис)")
 
+    # 8b. Бег по прямой: небольшой боковой уклон игнорируется, диагональ — только при явном уклоне
+    d, s = new_driver()
+    ev = step(d, DeviceState(lx=128, ly=0))      # чистый бег вперёд
+    assert ev == [_dik_key(17, False)], ev
+    ev = step(d, DeviceState(lx=191, ly=18))     # уклон ~30° вправо при беге вперёд: должен остаться только W
+    assert ev == [], ev
+    ev = step(d, DeviceState(lx=210, ly=31))     # уклон ~40° вправо: включается диагональ W+D
+    assert ev == [_dik_key(32, False)], ev
+    ev = step(d, DeviceState(lx=197, ly=22))     # вернулись к ~33°: гистерезис — диагональ ещё держится
+    assert ev == [], ev
+    ev = step(d, DeviceState(lx=171, ly=9))      # ~20°: диагональ выключается, остаётся прямой бег
+    assert ev == [_dik_key(32, True)], ev
+    print("  [ok] Бег по прямой: боковой уклон до ~35° игнорируется, диагональ включается при ~40° и держится до ~25°")
+
     # 9. Правый стик -> движение мыши с нужным знаком
     d, s = new_driver()
     ev = step(d, DeviceState(rx=255, ry=128), dt=0.05)
@@ -1984,6 +2071,26 @@ def cmd_selftest() -> int:
     dx_same = sum(e[1] for e in ev_n2 if e[0] == "move")
     assert dx_same == dx_normal, (dx_same, dx_normal)
     print(f"  [ok] Камера: обычный вид ×2 ({dx_normal} px/тик), прицеливание ×1 ({dx_aim} px/тик)")
+
+    # 9c. «Взмах» правым стиком: резкое отклонение вбок от центра добавляет импульс (смена цели в захвате)
+    d, s = new_driver()
+    assert step(d, DeviceState(rx=128, ry=128), dt=0.02) == []   # стик в центре
+    ev = step(d, DeviceState(rx=255, ry=128), dt=0.05)           # резко вправо (за 50 мс < 140 мс)
+    dx1 = sum(e[1] for e in ev if e[0] == "move")
+    assert dx1 == dx_normal + 170, (dx1, ev)                     # обычное движение + первая половина взмаха
+    ev = step(d, DeviceState(rx=255, ry=128), dt=0.01)
+    dx2 = sum(e[1] for e in ev if e[0] == "move")
+    assert 180 <= dx2 <= 205, (dx2, ev)                          # вторая половина взмаха
+    ev = step(d, DeviceState(rx=255, ry=128), dt=0.05)           # стик всё ещё отклонён — повторного взмаха нет
+    dx3 = sum(e[1] for e in ev if e[0] == "move")
+    assert dx3 < 120, (dx3, ev)
+    # в прицеливании взмахи отключены
+    d, s = new_driver()
+    step(d, DeviceState(rx=128, ry=128), dt=0.02)
+    ev = step(d, DeviceState(rx=255, ry=128, buttons=1 << 8), dt=0.05)
+    dx_aim_flick = sum(e[1] for e in ev if e[0] == "move")
+    assert dx_aim_flick == dx_aim, (dx_aim_flick, ev)
+    print("  [ok] «Взмах» правым стиком вбок: +340 px за ~16 мс (смена цели в захвате), в прицеле отключён")
 
     # 10. Слой меню Guide: Guide+крест -> Q (назад), Guide+крестовина -> только стрелка (без колеса и Shift)
     d, s = new_driver()

@@ -16,7 +16,8 @@
   },
   "movement": {
     "deadzone": 0.22,
-    "axis_threshold": 0.4
+    "diagonal_enter": 0.58,
+    "diagonal_keep": 0.42
   },
   "camera": {
     "deadzone": 0.16,
@@ -25,6 +26,9 @@
     "max_speed_y": 850.0,
     "normal_speed_multiplier": 2.7,
     "aim_button": "lt",
+    "flick_enabled": true,
+    "flick_threshold": 0.72,
+    "flick_burst_px": 340.0,
     "smoothing": 0.25,
     "invert_x": false,
     "invert_y": false
