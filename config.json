@@ -1,4 +1,5 @@
 {
+  "mode": "xinput",
   "nintendo_layout": true,
   "only_when_target_active": true,
   "target_processes": [

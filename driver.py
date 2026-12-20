@@ -23,6 +23,7 @@ import ctypes
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -31,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 APP_NAME = "Драйвер: Betop BFM (Game Stick) -> Dark Souls Remastered"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE_DIR = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
@@ -43,6 +44,12 @@ EVENT_LOG_PATH = os.path.join(BASE_DIR, "драйвер.log")
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    # Режим вывода:
+    #   "xinput"   — виртуальный Xbox 360-контроллер: игра видит Betop BFM как обычный XInput-геймпад
+    #                (нужен xinput1_3.dll-прокси из папки драйвера; устанавливается в папку игры автоматически);
+    #   "keyboard" — эмуляция клавиатуры и мыши по DarkSoulsKeys.ini (прежний режим).
+    "mode": "xinput",
+
     # Steam: «Использовать раскладку Nintendo» (preferences_20bc-5500-78b560b.vdf:
     # reverse_button_diamond_layout_v2 = 1). Меняет местами A<->B и X<->Y.
     "nintendo_layout": True,
@@ -1580,6 +1587,225 @@ def describe_state_change(prev: Optional[DeviceState], cur: DeviceState, nintend
 
 
 # ---------------------------------------------------------------------------
+# XInput: виртуальный Xbox 360-контроллер (режим "xinput")
+#
+# Драйвер читает HID-отчёты Betop BFM и пишет состояние геймпада в разделяемую память
+# Local\DS_Betop_XInput_v1. В папке игры лежит xinput1_3.dll-прокси: он прозрачно
+# передаёт вызовы в системный xinput1_3.dll, а для слота 0 отдаёт это состояние.
+# Игра (Dark Souls Remastered импортирует XINPUT1_3.dll) видит обычный Xbox 360-контроллер.
+# ---------------------------------------------------------------------------
+
+SHARED_MEMORY_NAME = "Local\\DS_Betop_XInput_v1"
+SHARED_MAGIC = 0x44534958          # 'X' 'I' 'S' 'D' (little-endian)
+SHARED_VERSION = 1
+PROXY_FILENAME = "xinput1_3.dll"
+PROXY_BACKUP_SUFFIX = ".orig"
+PROXY_MARKER = b"DS_BETOP_XINPUT_PROXY_V1"
+
+XINPUT_BTN: Dict[str, int] = {
+    "dpad_up": 0x0001, "dpad_down": 0x0002, "dpad_left": 0x0004, "dpad_right": 0x0008,
+    "start": 0x0010, "back": 0x0020, "ls": 0x0040, "rs": 0x0080,
+    "lb": 0x0100, "rb": 0x0200, "guide": 0x0400,
+    "a": 0x1000, "b": 0x2000, "x": 0x4000, "y": 0x8000,
+}
+
+
+class SharedXInputState(ctypes.Structure):
+    """Layout разделяемой памяти — должен совпадать с SharedXInput в proxy/xinput_proxy.c."""
+    _pack_ = 1
+    _fields_ = [
+        ("magic", wt.DWORD), ("version", wt.DWORD), ("seq", wt.DWORD), ("connected", wt.DWORD),
+        ("packet", wt.DWORD), ("buttons", wt.DWORD),
+        ("lt", ctypes.c_ubyte), ("rt", ctypes.c_ubyte), ("pad", ctypes.c_ubyte * 2),
+        ("lx", wt.LONG), ("ly", wt.LONG), ("rx", wt.LONG), ("ry", wt.LONG),
+        ("pid", wt.DWORD), ("heartbeat", wt.DWORD), ("reserved", wt.DWORD * 3),
+    ]
+
+
+assert ctypes.sizeof(SharedXInputState) == 64
+
+
+def axis_hid_to_xinput(raw: int, invert: bool = False) -> int:
+    """Сырая ось Betop 0..255 (центр 128) -> XInput SHORT -32768..32767."""
+    d = int(raw) - 128
+    if invert:
+        d = -d
+    if d >= 0:
+        v = int(round(d * 32767.0 / 127.0))
+    else:
+        v = int(round(d * 32768.0 / 128.0))
+    return int(clamp(v, -32768, 32767))
+
+
+def hid_to_xinput(pad: DeviceState, nintendo_layout: bool = True) -> Tuple[int, int, int, int, int, int, int]:
+    """Состояние Betop BFM -> (buttons, lt, rt, lx, ly, rx, ry) для XInput."""
+    ctrl, _ = logical_controls(pad, nintendo_layout)
+    hat_u, hat_d, hat_l, hat_r = hat_directions(pad.hat)
+    buttons = 0
+    if hat_u:
+        buttons |= XINPUT_BTN["dpad_up"]
+    if hat_d:
+        buttons |= XINPUT_BTN["dpad_down"]
+    if hat_l:
+        buttons |= XINPUT_BTN["dpad_left"]
+    if hat_r:
+        buttons |= XINPUT_BTN["dpad_right"]
+    for name in ("a", "b", "x", "y", "lb", "rb", "back", "start", "ls", "rs", "guide"):
+        if ctrl.get(name):
+            buttons |= XINPUT_BTN[name]
+    lt = 255 if ctrl.get("lt") else 0
+    rt = 255 if ctrl.get("rt") else 0
+    lx = axis_hid_to_xinput(pad.lx)
+    ly = axis_hid_to_xinput(pad.ly, invert=True)   # в HID Y растёт вниз, в XInput — вверх
+    rx = axis_hid_to_xinput(pad.rx)
+    ry = axis_hid_to_xinput(pad.ry, invert=True)
+    return (buttons, lt, rt, lx, ly, rx, ry)
+
+
+# --- WinAPI для разделяемой памяти ---
+kernel32.CreateFileMappingW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR]
+kernel32.CreateFileMappingW.restype = ctypes.c_void_p
+kernel32.MapViewOfFile.argtypes = [ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
+kernel32.MapViewOfFile.restype = ctypes.c_void_p
+kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+kernel32.UnmapViewOfFile.restype = wt.BOOL
+kernel32.GetTickCount.restype = wt.DWORD
+
+
+class XInputSharedWriter:
+    """Пишет состояние виртуального Xbox 360-контроллера в разделяемую память для прокси xinput1_3.dll."""
+
+    def __init__(self, nintendo_layout: bool = True, name: str = SHARED_MEMORY_NAME) -> None:
+        self.nintendo_layout = bool(nintendo_layout)
+        self.name = name
+        self._last_sig: Optional[Tuple[int, ...]] = None
+        self._packet = 0
+        self.handle: Optional[int] = None
+        self.ptr: Optional[int] = None
+        self.state: Optional[SharedXInputState] = None
+        self._open()
+
+    def _open(self) -> None:
+        PAGE_READWRITE = 0x04
+        FILE_MAP_READ_WRITE = 0x0002 | 0x0004
+        self.handle = kernel32.CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 4096, self.name)
+        if not self.handle:
+            raise OSError(f"CreateFileMappingW({self.name}): ошибка {ctypes.get_last_error()}")
+        self.ptr = kernel32.MapViewOfFile(self.handle, FILE_MAP_READ_WRITE, 0, 0, ctypes.sizeof(SharedXInputState))
+        if not self.ptr:
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(self.handle)
+            self.handle = None
+            raise OSError(f"MapViewOfFile: ошибка {err}")
+        ctypes.memset(self.ptr, 0, ctypes.sizeof(SharedXInputState))
+        self.state = SharedXInputState.from_address(self.ptr)
+        self.state.magic = SHARED_MAGIC
+        self.state.version = SHARED_VERSION
+        self.state.pid = os.getpid()
+        self.state.seq = 0
+        self.state.connected = 0
+        self.state.heartbeat = 0
+
+    def update(self, pad: DeviceState, connected: bool = True, active: bool = True) -> None:
+        if self.state is None:
+            return
+        total = hid_to_xinput(pad, self.nintendo_layout) if (connected and active) else (0, 0, 0, 0, 0, 0, 0)
+        if connected and total != self._last_sig:
+            self._last_sig = total
+            self._packet = (self._packet + 1) & 0xFFFFFFFF
+        buttons, lt, rt, lx, ly, rx, ry = total
+        seq = self.state.seq
+        self.state.seq = (seq + 1) & 0xFFFFFFFF     # нечётное — идёт запись (seqlock)
+        self.state.connected = 1 if connected else 0
+        self.state.packet = self._packet
+        self.state.buttons = buttons
+        self.state.lt = lt
+        self.state.rt = rt
+        self.state.lx = lx
+        self.state.ly = ly
+        self.state.rx = rx
+        self.state.ry = ry
+        self.state.pid = os.getpid()
+        self.state.heartbeat = int(kernel32.GetTickCount()) & 0xFFFFFFFF
+        self.state.seq = (seq + 2) & 0xFFFFFFFF
+
+    def close(self) -> None:
+        try:
+            if self.state is not None:
+                seq = self.state.seq
+                self.state.seq = (seq + 1) & 0xFFFFFFFF
+                self.state.connected = 0
+                self.state.heartbeat = 0
+                self.state.seq = (seq + 2) & 0xFFFFFFFF
+            if self.ptr:
+                kernel32.UnmapViewOfFile(self.ptr)
+        except Exception:
+            pass
+        self.ptr = None
+        self.state = None
+        try:
+            if self.handle:
+                kernel32.CloseHandle(self.handle)
+        except Exception:
+            pass
+        self.handle = None
+
+
+# --- Установка / удаление прокси xinput1_3.dll в папке игры ---
+
+def proxy_source_path() -> str:
+    return os.path.join(BASE_DIR, PROXY_FILENAME)
+
+
+def file_has_marker(path: str, marker: bytes = PROXY_MARKER) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            return marker in fh.read()
+    except Exception:
+        return False
+
+
+def install_xinput_proxy(game_exe: str) -> Tuple[bool, str]:
+    """Копирует наш xinput1_3.dll-прокси в папку игры; оригинал сохраняет как xinput1_3.dll.orig."""
+    src = proxy_source_path()
+    if not os.path.isfile(src) or not file_has_marker(src):
+        return (False, f"Не найден файл прокси {src} (он должен лежать рядом с драйвером).")
+    if not game_exe or not os.path.isfile(game_exe):
+        return (False, f"Не найден файл игры: {game_exe}")
+    game_dir = os.path.dirname(os.path.abspath(game_exe))
+    dest = os.path.join(game_dir, PROXY_FILENAME)
+    backup = dest + PROXY_BACKUP_SUFFIX
+    try:
+        if os.path.isfile(dest) and file_has_marker(dest):
+            return (True, f"XInput-прокси уже установлен: {dest}")
+        if os.path.isfile(dest) and not os.path.exists(backup):
+            shutil.copy2(dest, backup)
+        shutil.copy2(src, dest)
+        return (True, f"XInput-прокси установлен: {dest} (оригинал сохранён как {os.path.basename(backup)})")
+    except Exception as exc:
+        return (False, f"Не удалось установить XInput-прокси в {dest}: {exc}")
+
+
+def uninstall_xinput_proxy(game_exe: str) -> Tuple[bool, str]:
+    """Восстанавливает оригинальный xinput1_3.dll из резервной копии xinput1_3.dll.orig."""
+    if not game_exe:
+        return (False, "Не указан путь к игре.")
+    game_dir = os.path.dirname(os.path.abspath(game_exe))
+    dest = os.path.join(game_dir, PROXY_FILENAME)
+    backup = dest + PROXY_BACKUP_SUFFIX
+    try:
+        if not os.path.isfile(dest) or not file_has_marker(dest):
+            return (True, "XInput-прокси в папке игры не найден — восстанавливать нечего.")
+        if os.path.isfile(backup):
+            os.replace(backup, dest)
+            return (True, f"Оригинальный xinput1_3.dll восстановлен из {os.path.basename(backup)}.")
+        os.remove(dest)
+        return (True, "XInput-прокси удалён (резервной копии оригинала не было).")
+    except Exception as exc:
+        return (False, f"Не удалось удалить XInput-прокси: {exc}")
+
+
+# ---------------------------------------------------------------------------
 # Режимы запуска
 # ---------------------------------------------------------------------------
 
@@ -1653,10 +1879,16 @@ def run_driver(cfg: Dict[str, Any], config_path: str, force_global: bool = False
         return 0
 
     logger = ConsoleLogger(bool(cfg.get("log_events", False)))
-    provider = BindingsProvider(cfg)
-    driver = Driver(cfg, provider.bindings, sender=InputSender(), logger=logger)
+    xinput_mode = str(cfg.get("mode", "xinput")).strip().lower() == "xinput"
+    game_exe = str(game_override or cfg.get("game_exe") or "")
 
-    only_target = bool(cfg.get("only_when_target_active", True)) and not force_global
+    provider: Optional[BindingsProvider] = None
+    driver: Optional[Driver] = None
+    if not xinput_mode:
+        provider = BindingsProvider(cfg)
+        driver = Driver(cfg, provider.bindings, sender=InputSender(), logger=logger)
+
+    only_target = (not xinput_mode) and bool(cfg.get("only_when_target_active", True)) and not force_global
     watcher = FocusWatcher(cfg.get("target_processes", []), cfg.get("target_window_titles", ["DARK SOULS"]))
     dev = cfg["devices"]
     mgr = HidManager(dev["vid"], dev["pid"], dev["interfaces"])
@@ -1666,33 +1898,57 @@ def run_driver(cfg: Dict[str, Any], config_path: str, force_global: bool = False
     logger(f"{APP_NAME}  v{APP_VERSION}")
     logger("=" * 78)
     logger(f"Настройки: {config_path}")
-    logger(f"Раскладка клавиш: {provider.source}")
-    if provider.path:
-        b = driver.bindings
-        logger("  Крест/Круг (с учётом Nintendo layout=" + ("вкл" if cfg.get("nintendo_layout", True) else "выкл") + "):")
-        logger(f"    Круг [A]  -> {driver.binding_text('ACTION_Action_Action')}   (действие / подтвердить)")
-        logger(f"    Крест [B] -> {driver.binding_text('ACTION_Action_BackStep')}   (кувырок / бег)")
-        logger(f"    Треуг.[X] -> {driver.binding_text('ACTION_Action_UseGoods')}   (предмет)")
-        logger(f"    Квадр.[Y] -> {driver.binding_text('ACTION_Action_ChangeArmStyle')}   (двуручный хват)")
-        logger(f"    R1 -> {driver.binding_text('ACTION_Action_RightAction')} | R2 -> {driver.binding_text('ACTION_Action_RightSubAction')} | "
-               f"L1 -> {driver.binding_text('ACTION_Action_LeftAction')} | L2 -> {driver.binding_text('ACTION_Action_LeftSubAction')}")
-        logger(f"    R3 -> {driver.binding_text('ACTION_Camera_Lockon')} | Start -> {driver.binding_text('ACTION_MenuDisp_MenuDisp')} | "
-               f"Select -> {driver.binding_text('ACTION_MenuDisp_Gesture')} | L3 -> {driver.binding_text('ACTION_Move_Shift')} (ходьба)")
-        logger(f"    Крестовина: вверх {driver.binding_text('ACTION_Equip_ChangeMagic')}, вниз {driver.binding_text('ACTION_Equip_ChangeGoods')}, "
-               f"влево {driver.binding_text('ACTION_Equip_ChangeLeftWep')}, вправо {driver.binding_text('ACTION_Equip_ChangeRightWep')}")
+    if xinput_mode:
+        logger("Режим: XInput — виртуальный Xbox 360-контроллер (слот 0) через xinput1_3.dll-прокси")
+        logger("  Betop BFM (HID) -> драйвер -> общая память -> xinput1_3.dll в папке игры -> Dark Souls")
+        logger("  Кнопки (Nintendo layout " + ("вкл" if cfg.get("nintendo_layout", True) else "выкл") + "): "
+               "Круг -> A, Крест -> B, Треугольник -> X, Квадрат -> Y")
+        logger("  L1/R1 -> LB/RB, L2/R2 -> LT/RT, R3 -> клик правого стика, Start/Select -> Start/Back")
+        logger("  Стики и триггеры — аналоговые, как у обычного Xbox 360-контроллера.")
+    else:
+        logger(f"Раскладка клавиш: {provider.source}")
+        if provider.path:
+            b = driver.bindings
+            logger("  Крест/Круг (с учётом Nintendo layout=" + ("вкл" if cfg.get("nintendo_layout", True) else "выкл") + "):")
+            logger(f"    Круг [A]  -> {driver.binding_text('ACTION_Action_Action')}   (действие / подтвердить)")
+            logger(f"    Крест [B] -> {driver.binding_text('ACTION_Action_BackStep')}   (кувырок / бег)")
+            logger(f"    Треуг.[X] -> {driver.binding_text('ACTION_Action_UseGoods')}   (предмет)")
+            logger(f"    Квадр.[Y] -> {driver.binding_text('ACTION_Action_ChangeArmStyle')}   (двуручный хват)")
+            logger(f"    R1 -> {driver.binding_text('ACTION_Action_RightAction')} | R2 -> {driver.binding_text('ACTION_Action_RightSubAction')} | "
+                   f"L1 -> {driver.binding_text('ACTION_Action_LeftAction')} | L2 -> {driver.binding_text('ACTION_Action_LeftSubAction')}")
+            logger(f"    R3 -> {driver.binding_text('ACTION_Camera_Lockon')} | Start -> {driver.binding_text('ACTION_MenuDisp_MenuDisp')} | "
+                   f"Select -> {driver.binding_text('ACTION_MenuDisp_Gesture')} | L3 -> {driver.binding_text('ACTION_Move_Shift')} (ходьба)")
+            logger(f"    Крестовина: вверх {driver.binding_text('ACTION_Equip_ChangeMagic')}, вниз {driver.binding_text('ACTION_Equip_ChangeGoods')}, "
+                   f"влево {driver.binding_text('ACTION_Equip_ChangeLeftWep')}, вправо {driver.binding_text('ACTION_Equip_ChangeRightWep')}")
     if mgr.devices:
         logger(f"Донгл найден: HID-интерфейсы {', '.join(sorted(d.tag for d in mgr.devices.values()))}")
     else:
         logger("Донгл Betop BFM (20BC:5500) пока не найден — жду подключения...")
-    if only_target:
-        logger(f"Ввод отправляется только когда активно окно: {', '.join(cfg.get('target_processes', []))}")
+
+    bridge: Optional[XInputSharedWriter] = None
+    if xinput_mode:
+        try:
+            bridge = XInputSharedWriter(nintendo_layout=bool(cfg.get("nintendo_layout", True)))
+        except Exception as exc:
+            logger(f"[!] Не удалось создать разделяемую память XInput: {exc}")
+            mgr.close()
+            logger.close()
+            kernel32.CloseHandle(mutex)
+            return 2
+        if game_exe:
+            ok_proxy, msg_proxy = install_xinput_proxy(game_exe)
+            logger(("[i] " if ok_proxy else "[!] ") + msg_proxy)
+        else:
+            logger("[!] В config.json не задан game_exe — XInput-прокси установить некуда.")
     else:
-        logger("Ввод отправляется всегда (проверка фокуса отключена).")
+        if only_target:
+            logger(f"Ввод отправляется только когда активно окно: {', '.join(cfg.get('target_processes', []))}")
+        else:
+            logger("Ввод отправляется всегда (проверка фокуса отключена).")
     logger("Горячие клавиши: Ctrl+Alt+P — пауза/продолжить, Ctrl+Alt+Q — выход.")
     logger("Свернуть окно можно, закрывать во время игры — нет.\n")
 
     # --- режим --with-game: запустить игру после задержки и выйти после её закрытия ---
-    game_exe = str(game_override or cfg.get("game_exe") or "")
     try:
         game_delay = float(delay_override) if delay_override is not None else float(cfg.get("game_launch_delay_ms", 2500)) / 1000.0
     except (TypeError, ValueError):
@@ -1714,6 +1970,8 @@ def run_driver(cfg: Dict[str, Any], config_path: str, force_global: bool = False
             logger("[!] " + msg.replace("\n", " "))
             restore_console()
             show_message(msg, error=True)
+            if bridge is not None:
+                bridge.close()
             mgr.close()
             logger.close()
             kernel32.CloseHandle(mutex)
@@ -1727,6 +1985,7 @@ def run_driver(cfg: Dict[str, Any], config_path: str, force_global: bool = False
     paused = False
     prev_pause_hotkey = False
     prev_exit_hotkey = False
+    xinput_last_seen = 0.0   # последний момент, когда донгл был на связи (короткий grace-период)
     last_tick = time.perf_counter()
     period = 1.0 / 125.0
     last_status = ""
@@ -1797,21 +2056,32 @@ def run_driver(cfg: Dict[str, Any], config_path: str, force_global: bool = False
             dt = clamp(now - last_tick, 0.001, 0.05)
             last_tick = now
 
-            if provider.poll(now):
+            if (not xinput_mode) and provider is not None and provider.poll(now) and driver is not None:
                 driver.set_bindings(provider.bindings)
                 logger(f"[i] Раскладка клавиш перечитана из {provider.source}")
 
             pad = mgr.combined_state()
             connected = mgr.connected
-            if only_target:
-                focused = watcher.is_target_active(now)
-            else:
+            if xinput_mode:
+                if connected > 0:
+                    xinput_last_seen = now
+                # Короткие пропадания HID (например, при старте игры) не должны «отключать» виртуальный
+                # геймпад: держим connected ещё 3 секунды после последнего успешного чтения донгла.
+                xs_connected = (connected > 0) or ((now - xinput_last_seen) < 3.0)
+                if bridge is not None:
+                    bridge.update(pad, connected=xs_connected, active=not paused)
                 focused = True
-            active = focused and not paused and connected > 0
-            if connected == 0:
-                active = False
-
-            driver.tick(pad, active, now, dt)
+                active = (connected > 0) and not paused
+            else:
+                if only_target:
+                    focused = watcher.is_target_active(now)
+                else:
+                    focused = True
+                active = focused and not paused and connected > 0
+                if connected == 0:
+                    active = False
+                if driver is not None:
+                    driver.tick(pad, active, now, dt)
 
             # --- статус в заголовке окна и консоли ---
             if now - last_status_time >= 0.25:
@@ -1822,6 +2092,9 @@ def run_driver(cfg: Dict[str, Any], config_path: str, force_global: bool = False
                 elif paused:
                     status = "ПАУЗА (Ctrl+Alt+P — продолжить)"
                     title_status = "Драйвер DS — ПАУЗА"
+                elif xinput_mode:
+                    status = "АКТИВНО — XInput-геймпад (слот 0), ввод идёт в игру"
+                    title_status = "Драйвер DS — XInput активен"
                 elif not focused:
                     pname, ptitle = watcher.current(now)
                     what = pname or ptitle or "другое окно"
@@ -1845,7 +2118,13 @@ def run_driver(cfg: Dict[str, Any], config_path: str, force_global: bool = False
         logger("\nCtrl+C — выход.")
     finally:
         try:
-            driver.release_all()
+            if driver is not None:
+                driver.release_all()
+        except Exception:
+            pass
+        try:
+            if bridge is not None:
+                bridge.close()
         except Exception:
             pass
         mgr.close()
@@ -2176,6 +2455,50 @@ def cmd_selftest() -> int:
     assert e1 == [_dik_key(18, False)] and e2 == [_dik_key(18, True)], (e1, e2)
     print("  [ok] Nintendo layout = false: Крест -> E, Круг -> Пробел")
 
+    # 12b. XInput: преобразование HID -> состояние Xbox 360-контроллера
+    xi = hid_to_xinput(DeviceState(buttons=(1 << 1), hat=2, lx=255, ly=0, rx=0, ry=255), True)
+    buttons, lt, rt, lx, ly, rx, ry = xi
+    assert (buttons & XINPUT_BTN["a"]) and not (buttons & XINPUT_BTN["b"]), hex(buttons)   # круг -> A (Nintendo layout)
+    assert buttons & XINPUT_BTN["dpad_right"], hex(buttons)
+    assert (lt, rt) == (0, 0)
+    assert (lx, ly, rx, ry) == (32767, 32767, -32768, -32512), xi
+    xi2 = hid_to_xinput(DeviceState(buttons=(1 << 0) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 9) | (1 << 11)), True)
+    b2 = xi2[0]
+    assert (b2 & XINPUT_BTN["b"]) and (b2 & XINPUT_BTN["y"]) and (b2 & XINPUT_BTN["x"]) and not (b2 & XINPUT_BTN["a"]), hex(b2)
+    assert xi2[1] == 255 and xi2[2] == 255 and (b2 & XINPUT_BTN["start"])
+    assert hid_to_xinput(DeviceState(), True) == (0, 0, 0, 0, 0, 0, 0)
+    print("  [ok] XInput: HID -> Xbox 360-контроллер (кнопки, D-pad, триггеры, аналоговые стики)")
+
+    # 12c. XInput: разделяемая память + прокси xinput1_3.dll
+    proxy_path = proxy_source_path()
+    if os.path.isfile(proxy_path):
+        class _XG(ctypes.Structure):
+            _fields_ = [("wButtons", wt.WORD), ("bLeftTrigger", ctypes.c_ubyte), ("bRightTrigger", ctypes.c_ubyte),
+                        ("sThumbLX", ctypes.c_short), ("sThumbLY", ctypes.c_short),
+                        ("sThumbRX", ctypes.c_short), ("sThumbRY", ctypes.c_short)]
+
+        class _XS(ctypes.Structure):
+            _fields_ = [("dwPacketNumber", wt.DWORD), ("Gamepad", _XG)]
+
+        w = XInputSharedWriter(True)
+        xdll = ctypes.WinDLL(proxy_path)
+        xdll.XInputGetState.argtypes = [wt.DWORD, ctypes.POINTER(_XS)]
+        xdll.XInputGetState.restype = wt.DWORD
+        st = _XS()
+        w.update(DeviceState(buttons=1 << 1, lx=255, ly=0, rx=128, ry=128), connected=True, active=True)
+        rc = xdll.XInputGetState(0, ctypes.byref(st))
+        assert rc == 0 and (st.Gamepad.wButtons & XINPUT_BTN["a"]) and st.Gamepad.sThumbLX == 32767 \
+            and st.Gamepad.sThumbLY == 32767, (rc, st.Gamepad.wButtons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY)
+        rc_real = xdll.XInputGetState(1, ctypes.byref(st))
+        assert rc_real == 1167, rc_real            # реального второго контроллера нет — уходит в системный XInput
+        w.update(DeviceState(), connected=False, active=False)
+        rc_off = xdll.XInputGetState(0, ctypes.byref(st))
+        assert rc_off == 1167, rc_off              # без драйвера прокси прозрачно отдаёт системный XInput
+        w.close()
+        print("  [ok] XInput-прокси xinput1_3.dll: виртуальный геймпад в слоте 0, без драйвера — откат к системному XInput")
+    else:
+        print("  [i] xinput1_3.dll-прокси не найден рядом с драйвером — проверка прокси пропущена")
+
     # 13. Служебные функции запуска с игрой: список процессов и защита от второго экземпляра
     names = running_process_names()
     assert len(names) > 0 and all(n == n.lower() for n in names), "не удалось получить список процессов"
@@ -2216,6 +2539,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--game-delay", type=float, default=-1.0,
                         help="задержка перед запуском игры, сек (по умолчанию из config.json)")
     parser.add_argument("--minimize", action="store_true", help="свернуть окно драйвера (для ярлыка)")
+    parser.add_argument("--xinput", action="store_true",
+                        help="режим виртуального Xbox 360-контроллера (XInput, по умолчанию)")
+    parser.add_argument("--keyboard", action="store_true",
+                        help="режим эмуляции клавиатуры и мыши по DarkSoulsKeys.ini (прежний режим)")
+    parser.add_argument("--install-proxy", action="store_true",
+                        help="установить xinput1_3.dll-прокси в папку игры (оригинал сохраняется как xinput1_3.dll.orig) и выйти")
+    parser.add_argument("--uninstall-proxy", action="store_true",
+                        help="восстановить оригинальный xinput1_3.dll в папке игры и выйти")
     parser.add_argument("--version", action="store_true", help="версия")
     args = parser.parse_args(argv)
 
@@ -2230,6 +2561,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_list(cfg)
     if args.check:
         return cmd_check(cfg, args.seconds)
+    if args.keyboard:
+        cfg["mode"] = "keyboard"
+    elif args.xinput:
+        cfg["mode"] = "xinput"
+    game_exe = str(args.game or cfg.get("game_exe") or "")
+    if args.install_proxy or args.uninstall_proxy:
+        ok, msg = install_xinput_proxy(game_exe) if args.install_proxy else uninstall_xinput_proxy(game_exe)
+        print(("[ok] " if ok else "[!] ") + msg)
+        return 0 if ok else 1
     force_global = bool(args.test_emit or args.no_focus)
     if force_global:
         cfg["only_when_target_active"] = False
