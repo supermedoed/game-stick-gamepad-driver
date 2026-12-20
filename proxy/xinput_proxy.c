@@ -100,6 +100,14 @@ typedef struct {
     BYTE BatteryLevel;
 } XINPUT_BATTERY_INFORMATION;
 
+typedef struct {
+    WORD  VirtualKey;
+    WCHAR Unicode;
+    WORD  Flags;
+    BYTE  UserIndex;
+    BYTE  HidCode;
+} XINPUT_KEYSTROKE;   /* 8 байт */
+
 /* Метка, по которой установщик драйвера отличает наш прокси от оригинального xinput1_3.dll */
 static const char DSIX_MARKER[] = "DS_BETOP_XINPUT_PROXY_V1";
 
@@ -108,6 +116,8 @@ static volatile LONG g_enabled = 1;
 static HANDLE g_map = NULL;
 static SharedXInput *g_view = NULL;
 static DWORD g_next_open_try = 0;
+static SharedXInput g_last_valid;   /* последнее удачно прочитанное состояние */
+static int g_have_last = 0;
 
 static void marker_keep(void)
 {
@@ -141,7 +151,17 @@ static FARPROC real_proc_ord(int ord)
     return g_real ? GetProcAddress(g_real, (LPCSTR)(ULONG_PTR)ord) : NULL;
 }
 
-/* Читает актуальное состояние виртуального геймпада. 1 = есть валидные данные. */
+/*
+ * Читает актуальное состояние виртуального геймпада. 1 = есть валидные данные.
+ *
+ * Важно: кратковременная коллизия с писателем (seq нечётный / изменился во время чтения)
+ * НЕ должна приводить к откату на системный XInput и ложному «контроллер отключён» (1167) —
+ * иначе игра может на мгновение решить, что геймпад выдернули (это проявлялось как
+ * периодические «зависания»/застревания ввода). Поэтому:
+ *   1) несколько раз пробуем прочитать seqlock;
+ *   2) если не вышло — отдаём последнее удачно прочитанное состояние, если heartbeat свежий;
+ *   3) откат к системному XInput — только если драйвера нет / connected=0 / heartbeat устарел.
+ */
 static int read_shared(SharedXInput *out, DWORD now)
 {
     int i;
@@ -165,24 +185,41 @@ static int read_shared(SharedXInput *out, DWORD now)
         g_view = (SharedXInput *)p;
     }
 
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < 64; i++) {
         uint32_t s1 = g_view->seq;
         uint32_t s2;
+        SharedXInput tmp;
 
-        if (s1 & 1u)
+        if (s1 & 1u) {
+            if ((i & 7) == 7)
+                SwitchToThread();
             continue;
+        }
         __sync_synchronize();
-        memcpy(out, (const void *)g_view, sizeof(SharedXInput));
+        memcpy(&tmp, (const void *)g_view, sizeof(tmp));
         __sync_synchronize();
         s2 = g_view->seq;
         if (s1 != s2)
             continue;
-        if (out->magic != DSIX_MAGIC || out->version != DSIX_VERSION)
+
+        if (tmp.magic != DSIX_MAGIC || tmp.version != DSIX_VERSION) {
+            g_have_last = 0;
             return 0;
-        if (!out->connected)
+        }
+        if (!tmp.connected) {
+            g_have_last = 0;
             return 0;
-        if ((uint32_t)(now - out->heartbeat) > DSIX_HEARTBEAT_MS)
-            return 0; /* драйвер не запущен или завис */
+        }
+        if ((uint32_t)(now - tmp.heartbeat) > DSIX_HEARTBEAT_MS)
+            return 0; /* драйвер не запущен или завис: откат к системному XInput */
+        g_last_valid = tmp;
+        g_have_last = 1;
+        *out = tmp;
+        return 1;
+    }
+
+    if (g_have_last && (uint32_t)(now - g_last_valid.heartbeat) <= DSIX_HEARTBEAT_MS) {
+        *out = g_last_valid;
         return 1;
     }
     return 0;
@@ -310,8 +347,8 @@ DWORD WINAPI XInputGetKeystroke(DWORD dwUserIndex, DWORD dwReserved, void *pKeys
     PFN fn;
 
     if (dwUserIndex == 0 && read_shared(&sh, GetTickCount())) {
-        if (pKeystroke && sizeof(XINPUT_STATE) >= 16)
-            ZeroMemory(pKeystroke, 16);
+        if (pKeystroke)
+            ZeroMemory(pKeystroke, sizeof(XINPUT_KEYSTROKE));   /* ровно 8 байт, не больше! */
         return DSIX_ERROR_EMPTY;
     }
     fn = (PFN)real_proc("XInputGetKeystroke");

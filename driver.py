@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 APP_NAME = "Драйвер: Betop BFM (Game Stick) -> Dark Souls Remastered"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 
 FROZEN = bool(getattr(sys, "frozen", False))
 BASE_DIR = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
@@ -785,7 +785,12 @@ class HidManager:
         return sum(1 for d in self.devices.values() if d.handle and not d.failed)
 
     def combined_state(self) -> DeviceState:
-        live = [d.state for d in self.devices.values() if d.handle and not d.failed]
+        # Сторож: если интерфейс молчит дольше HID_STALE_S (потеря связи с беспроводным джойстиком),
+        # его последнее состояние не удерживаем — иначе стик/кнопка могут «залипнуть» (например,
+        # бесконечная прокрутка вниз в меню). Такие данные считаются нейтральными до новых отчётов.
+        now = time.perf_counter()
+        live = [d.state for d in self.devices.values()
+                if d.handle and not d.failed and (now - d.last_data_time) <= HID_STALE_S]
         if not live:
             return DeviceState()
         if len(live) == 1:
@@ -1598,6 +1603,7 @@ def describe_state_change(prev: Optional[DeviceState], cur: DeviceState, nintend
 SHARED_MEMORY_NAME = "Local\\DS_Betop_XInput_v1"
 SHARED_MAGIC = 0x44534958          # 'X' 'I' 'S' 'D' (little-endian)
 SHARED_VERSION = 1
+HID_STALE_S = 0.4                  # если от HID-интерфейса нет отчётов дольше — его состояние нейтрально
 PROXY_FILENAME = "xinput1_3.dll"
 PROXY_BACKUP_SUFFIX = ".orig"
 PROXY_MARKER = b"DS_BETOP_XINPUT_PROXY_V1"
@@ -1777,7 +1783,15 @@ def install_xinput_proxy(game_exe: str) -> Tuple[bool, str]:
     backup = dest + PROXY_BACKUP_SUFFIX
     try:
         if os.path.isfile(dest) and file_has_marker(dest):
-            return (True, f"XInput-прокси уже установлен: {dest}")
+            # Прокси уже наш; если рядом лежит более новая версия (после обновления драйвера) — обновляем.
+            try:
+                same = open(src, "rb").read() == open(dest, "rb").read()
+            except Exception:
+                same = True
+            if same:
+                return (True, f"XInput-прокси уже установлен: {dest}")
+            shutil.copy2(src, dest)
+            return (True, f"XInput-прокси обновлён: {dest}")
         if os.path.isfile(dest) and not os.path.exists(backup):
             shutil.copy2(dest, backup)
         shutil.copy2(src, dest)
@@ -2491,13 +2505,47 @@ def cmd_selftest() -> int:
             and st.Gamepad.sThumbLY == 32767, (rc, st.Gamepad.wButtons, st.Gamepad.sThumbLX, st.Gamepad.sThumbLY)
         rc_real = xdll.XInputGetState(1, ctypes.byref(st))
         assert rc_real == 1167, rc_real            # реального второго контроллера нет — уходит в системный XInput
+        # XInputGetKeystroke: виртуальный слот не должен писать в буфер больше 8 байт (sizeof(XINPUT_KEYSTROKE))
+        xdll.XInputGetKeystroke.argtypes = [wt.DWORD, wt.DWORD, ctypes.c_void_p]
+        xdll.XInputGetKeystroke.restype = wt.DWORD
+        ks_buf = (ctypes.c_ubyte * 16)(*([0xAA] * 16))
+        rc_ks = xdll.XInputGetKeystroke(0, 0, ctypes.cast(ks_buf, ctypes.c_void_p))
+        assert rc_ks == 271 and bytes(ks_buf[:8]) == b"\x00" * 8 and bytes(ks_buf[8:]) == b"\xaa" * 8, \
+            (rc_ks, bytes(ks_buf))
+        # Коллизия seqlock (seq нечётный — драйвер как раз пишет) не должна давать ложное «отключение»:
+        # прокси обязан вернуть последнее удачное состояние, а не 1167.
+        w.state.seq = w.state.seq | 1
+        st_cached = _XS()
+        rc_cached = xdll.XInputGetState(0, ctypes.byref(st_cached))
+        assert rc_cached == 0 and st_cached.Gamepad.wButtons == st.Gamepad.wButtons \
+            and st_cached.Gamepad.sThumbLX == 32767, (rc_cached, st_cached.Gamepad.wButtons)
+        w.state.seq = 0
         w.update(DeviceState(), connected=False, active=False)
         rc_off = xdll.XInputGetState(0, ctypes.byref(st))
         assert rc_off == 1167, rc_off              # без драйвера прокси прозрачно отдаёт системный XInput
         w.close()
-        print("  [ok] XInput-прокси xinput1_3.dll: виртуальный геймпад в слоте 0, без драйвера — откат к системному XInput")
+        print("  [ok] XInput-прокси xinput1_3.dll: слот 0 — виртуальный геймпад, коллизия чтения не даёт "
+              "ложного отключения, без драйвера — откат к системному XInput")
     else:
         print("  [i] xinput1_3.dll-прокси не найден рядом с драйвером — проверка прокси пропущена")
+
+    # 12d. HID-сторож: «замолчавший» интерфейс не удерживает залипшее состояние (стик/кнопки)
+    hm = HidManager("20BC", "5500", [])
+    now_h = time.perf_counter()
+    hd1 = HidGamepad("\\\\?\\hid#vid_20bc&pid_5500&mi_00#test1")
+    hd2 = HidGamepad("\\\\?\\hid#vid_20bc&pid_5500&mi_01#test2")
+    hd1.handle = 1
+    hd1.state = DeviceState(buttons=1, lx=255, ly=128, rx=128, ry=128)
+    hd1.last_data_time = now_h
+    hd2.handle = 1
+    hd2.state = DeviceState(buttons=0, lx=0, ly=0, rx=128, ry=128)   # «застрявший вниз» стик
+    hd2.last_data_time = now_h - 5.0                                 # но отчётов нет уже 5 секунд
+    hm.devices = {hd1.path: hd1, hd2.path: hd2}
+    st_h = hm.combined_state()
+    assert st_h.buttons == 1 and st_h.lx == 255 and st_h.ly == 128, st_h
+    hd1.last_data_time = now_h - 5.0
+    assert hm.combined_state() == DeviceState()
+    print("  [ok] HID-сторож: интерфейс без отчётов > 0.4 с считается нейтральным (нет «залипшего» стика)")
 
     # 13. Служебные функции запуска с игрой: список процессов и защита от второго экземпляра
     names = running_process_names()
